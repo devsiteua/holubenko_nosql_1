@@ -15,6 +15,8 @@
 - PyMongo
 - pandas
 
+`mongosh` використовується для запуску JavaScript-скриптів із запитами та агрегаціями.
+
 ### Встановлення залежностей
 
 ```bash
@@ -596,3 +598,255 @@ mongosh "$(grep '^MONGO_URI=' .env | cut -d '=' -f2-)" --file queries/part3_aggr
 
 Поріг `100` у цьому завданні використовується як мінімальний захист від занадто малих груп і робить порівняння жанрів більш стабільним.
 
+---
+
+---
+
+# Частина 4 — Індекси та оптимізація
+
+У цій частині перевіряється, як індекси впливають на виконання запитів. Для аналізу використовується метод `explain("executionStats")`, який показує план виконання запиту та кількість переглянутих документів і ключів індексу.
+
+Файл зі скриптом:
+
+```text
+queries/part4_indexes.js
+```
+
+Команда запуску:
+
+```bash
+mongosh "$(grep '^MONGO_URI=' .env | cut -d '=' -f2-)" --file queries/part4_indexes.js
+```
+
+## Завдання 1. Аналіз запиту та індексація
+
+Початковий запит:
+
+```js
+db.tracks.find({
+  track_genre: "pop",
+  "audio_features.danceability": { $gte: 0.7 }
+}).sort({ popularity: -1 }).toArray();
+```
+
+Цей запит:
+
+- фільтрує треки за жанром `pop`;
+- фільтрує за вкладеним полем `"audio_features.danceability"`;
+- сортує результат за `popularity`.
+
+### Результат `explain()` до створення індексу
+
+Фрагмент результату:
+
+```js
+{
+  winningPlan: {
+    stage: "SORT",
+    sortPattern: {
+      popularity: -1
+    },
+    inputStage: {
+      stage: "COLLSCAN"
+    }
+  },
+  executionStats: {
+    executionTimeMillis: 75,
+    totalDocsExamined: 113999,
+    totalKeysExamined: 0,
+    nReturned: 354
+  }
+}
+```
+
+До створення індексу MongoDB виконувала `COLLSCAN`, тобто повне сканування колекції. Було переглянуто `113999` документів, хоча результат містив тільки `354` документи. Також MongoDB окремо виконувала сортування через стадію `SORT`.
+
+### Створений індекс
+
+```js
+db.tracks.createIndex(
+  {
+    track_genre: 1,
+    popularity: -1,
+    "audio_features.danceability": 1
+  },
+  {
+    name: "idx_genre_popularity_danceability"
+  }
+);
+```
+
+У цьому індексі:
+
+- `track_genre` використовується для точного збігу;
+- `popularity` допомагає з сортуванням;
+- `"audio_features.danceability"` використовується для умови діапазону.
+
+### Результат `explain()` після створення індексу
+
+Фрагмент результату:
+
+```js
+{
+  winningPlan: {
+    stage: "FETCH",
+    inputStage: {
+      stage: "IXSCAN",
+      indexName: "idx_genre_popularity_danceability"
+    }
+  },
+  executionStats: {
+    executionTimeMillis: 2,
+    totalDocsExamined: 354,
+    totalKeysExamined: 412,
+    nReturned: 354
+  }
+}
+```
+
+Після створення індексу MongoDB використала `IXSCAN`, тобто сканування індексу. Кількість переглянутих документів зменшилась із `113999` до `354`, а час виконання зменшився приблизно з `75 ms` до `2 ms`.
+
+Індекс використовується, тому що в `winningPlan` видно:
+
+```text
+stage: "IXSCAN"
+indexName: "idx_genre_popularity_danceability"
+```
+
+## Завдання 2. Індекс для інших полів
+
+Потрібно оптимізувати пошук музики для роботи за полями:
+
+- `"audio_features.instrumentalness"`;
+- `"audio_features.speechiness"`;
+- `explicit`.
+
+Запит:
+
+```js
+{
+  "audio_features.instrumentalness": { $gt: 0.5 },
+  "audio_features.speechiness": { $lt: 0.1 },
+  explicit: false
+}
+```
+
+Створений індекс:
+
+```js
+db.tracks.createIndex(
+  {
+    explicit: 1,
+    "audio_features.instrumentalness": 1,
+    "audio_features.speechiness": 1
+  },
+  {
+    name: "idx_work_music_features"
+  }
+);
+```
+
+Фрагмент `explain()`:
+
+```js
+{
+  winningPlan: {
+    stage: "FETCH",
+    inputStage: {
+      stage: "IXSCAN",
+      indexName: "idx_work_music_features"
+    }
+  },
+  executionStats: {
+    executionTimeMillis: 35,
+    totalDocsExamined: 16141,
+    totalKeysExamined: 16602,
+    nReturned: 16141
+  }
+}
+```
+
+Індекс використовується, тому що в плані виконання є:
+
+```text
+stage: "IXSCAN"
+indexName: "idx_work_music_features"
+```
+
+Поле `explicit` стоїть першим в індексі, тому що це точна умова (`false`). Після нього йдуть числові поля з умовами діапазону.
+
+## Завдання 3. Покривний запит
+
+Умова дає запит:
+
+```js
+db.tracks.find({
+  track_genre: "pop",
+  popularity: { $gte: 70 }
+});
+```
+
+Питання: чи є цей запит покривним?
+
+У такому вигляді цей запит **не є покривним**, навіть якщо індекс із Завдання 1 уже існує.
+
+Індекс із Завдання 1 містить поля:
+
+```js
+{
+  track_genre: 1,
+  popularity: -1,
+  "audio_features.danceability": 1
+}
+```
+
+У фільтрі запиту використовуються `track_genre` і `popularity`, тобто ці поля є в індексі. Але запит без проєкції повертає повний документ. Повний документ не зберігається в індексі, тому MongoDB має звертатися до самої колекції.
+
+Також MongoDB за замовчуванням повертає поле `_id`. Якщо `_id` не входить в індекс і явно не виключений, це також заважає запиту бути покривним.
+
+Щоб зробити запит покривним, потрібно обмежити проєкцію тільки полями з індексу і виключити `_id`:
+
+```js
+db.tracks.find(
+  {
+    track_genre: "pop",
+    popularity: { $gte: 70 }
+  },
+  {
+    _id: 0,
+    track_genre: 1,
+    popularity: 1,
+    "audio_features.danceability": 1
+  }
+);
+```
+
+Фрагмент `explain()` для такого варіанту:
+
+```js
+{
+  winningPlan: {
+    stage: "PROJECTION_DEFAULT",
+    inputStage: {
+      stage: "IXSCAN",
+      indexName: "idx_genre_popularity_danceability"
+    }
+  },
+  executionStats: {
+    executionTimeMillis: 0,
+    totalDocsExamined: 0,
+    totalKeysExamined: 317,
+    nReturned: 317
+  }
+}
+```
+
+Ключове поле:
+
+```text
+totalDocsExamined: 0
+```
+
+Це означає, що MongoDB не читала документи з колекції, а взяла всі потрібні дані з індексу. Тому модифікований запит із правильною проєкцією є покривним, а початковий запит із умови без проєкції — ні.
+
+Тому важливо не тільки створити індекс, а й контролювати, які поля реально повертає запит.
